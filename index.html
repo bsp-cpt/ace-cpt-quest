@@ -152,10 +152,162 @@ function zoomFrom(t){var w=t.closest&&t.closest(".fig .svgw, .qimg");if(!w||t.cl
 document.addEventListener("click",function(e){zoomFrom(e.target)});
 document.addEventListener("keydown",function(e){if(e.key==="Escape")closeLB();else if((e.key==="Enter"||e.key===" ")&&zoomFrom(e.target))e.preventDefault()});
 
+/* ===== BSP cloud sync (username + 4-digit PIN). Self-contained; identical in all four apps. ===== */
+var SYNC=(function(){
+  const SYNC_URL='https://script.google.com/macros/s/AKfycbyfEDCauQLhZAeR2y2fv6Qf26g9b3RS4P5paUyYylzjuhSft4N3R91MasGA-VN_mcwIeQ/exec';
+  const SESSION_KEY='bsp-sync-session-v1', SKIP_KEY='bsp-sync-skip-v1';
+  const TXT={
+    en:{title:'Save your progress',sub:'Make a quick account so your progress follows you to any phone or computer. One account works for all four courses.',tabNew:'Create account',tabIn:'Log in',user:'Username',userPh:'e.g. sunny_sam',pin:'4-digit PIN',pinPh:'• • • •',hint:'Pick a PIN that is easy for you to remember.',btnNew:'Create my account',btnIn:'Log in',skip:'Skip for now',wait:'One moment…',
+      eName:'Please use 2 to 20 characters for your username.',ePin:'Your PIN needs exactly 4 digits (numbers only).',eTaken:'That username is already taken. Try another one, or switch to Log in.',eNoUser:'We could not find that username. Check the spelling, or create a new account.',eWrong:'That PIN does not match. Please try again.',eWrongLeft:function(n){return 'That PIN does not match. '+n+' tries left before a short break.'},eLock:function(m){return 'Too many tries. Please take a short break and try again in about '+m+' min.'},eNet:'We could not reach the server. Check your connection, or skip for now. Your progress is safe on this device.',eRelog:'Please log in again to keep syncing.',eBig:'Your progress is too large to sync right now.',
+      hi:'Hi',synced:'Synced',lastSync:'Last synced',never:'not yet',pending:'Waiting to sync',offline:'Offline right now. We will sync when you are back.',syncNow:'Sync now',logout:'Log out',close:'Close',signin:'Sign in to sync',acct:'Your account',welcomeNew:'Account created! Your progress is saved.',welcomeIn:'Welcome back! Your progress is up to date.',out:'Logged out. Your progress stays on this device.',syncing:'Syncing…',done:'All synced ✓'},
+    zh:{title:'保存我的进度',sub:'注册一个简单的账号，进度就会跟着你，换手机、换电脑都不会丢。一个账号通用于全部四门课。',tabNew:'创建账号',tabIn:'登录',user:'用户名',userPh:'例如：小明',pin:'4 位数字密码',pinPh:'• • • •',hint:'密码只要 4 个数字，选一个自己好记的就行。',btnNew:'创建我的账号',btnIn:'登录',skip:'先跳过',wait:'请稍等…',
+      eName:'用户名请用 2 到 20 个字符。',ePin:'密码需要正好 4 位数字（只能是数字）。',eTaken:'这个用户名已经有人用啦，换一个试试，或者直接点「登录」。',eNoUser:'没有找到这个用户名，请检查拼写，或者创建新账号。',eWrong:'密码不对，请再试一次。',eWrongLeft:function(n){return '密码不对，还可以再试 '+n+' 次，之后需要休息一会儿。'},eLock:function(m){return '试得太多次了，请休息一下，大约 '+m+' 分钟后再来。'},eNet:'暂时连不上服务器，请检查网络，或者先跳过。你的进度仍安全保存在这台设备上。',eRelog:'请重新登录，以继续同步进度。',eBig:'进度内容太大，暂时无法同步。',
+      hi:'你好',synced:'已同步',lastSync:'上次同步',never:'还没有',pending:'等待同步',offline:'现在没有网络，恢复后会自动同步。',syncNow:'立即同步',logout:'退出登录',close:'关闭',signin:'登录以同步',acct:'我的账号',welcomeNew:'账号创建成功，进度已保存 🎉',welcomeIn:'欢迎回来！进度已是最新。',out:'已退出登录，进度仍保存在这台设备上。',syncing:'同步中……',done:'已全部同步 ✓'}
+  };
+  var C=null,T=TXT.en,sess=null,timer=null,busy=false,dirty=false,lastOk=0,lastPull=0,chip=null,offline=false,modal=null;
+  function on(){return /^https:\/\//.test(SYNC_URL)}
+  function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}catch(e){return null}}
+  function readSess(){try{var s=JSON.parse(ls(SESSION_KEY));if(s&&s.u&&/^\d{4}$/.test(s.p))return s}catch(e){}return null}
+  function api(body,keep){
+    var ctl=window.AbortController?new AbortController():null,t=setTimeout(function(){ctl&&ctl.abort()},20000);
+    return fetch(SYNC_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body),keepalive:!!keep,signal:ctl?ctl.signal:undefined})
+      .then(function(r){return r.json()}).then(function(j){clearTimeout(t);return j},function(e){clearTimeout(t);throw e})}
+  function stable(o){if(Array.isArray(o))return o.map(stable);if(o&&typeof o==='object'){var r={};Object.keys(o).sort().forEach(function(k){r[k]=stable(o[k])});return r}return o}
+  function same(a,b){return JSON.stringify(stable(a))===JSON.stringify(stable(b))}
+  function errMsg(j){var c=j&&j.error;if(c==='exists')return T.eTaken;if(c==='no_user')return T.eNoUser;if(c==='wrong_pin')return j.left!=null&&j.left<=5&&j.left>0?T.eWrongLeft(j.left):T.eWrong;if(c==='locked')return T.eLock(j.minutes||15);if(c==='bad_username')return T.eName;if(c==='bad_pin')return T.ePin;if(c==='too_big')return T.eBig;return T.eNet}
+  function parse(s){try{return s?JSON.parse(s):null}catch(e){return null}}
+  /* ---- apply a cloud snapshot (merge, never lose) ---- */
+  function absorb(dataStr){
+    var cloud=parse(dataStr),local=C.get();
+    if(cloud&&typeof cloud==='object'){var m=C.merge(local,cloud);if(m&&!same(m,local))C.set(m)}
+  }
+  function pull(){ // login-style load + merge + push
+    if(!sess)return Promise.resolve(false);
+    return api({action:'login',username:sess.u,pin:sess.p,app:C.app}).then(function(j){
+      if(j&&j.ok){offline=false;lastPull=Date.now();absorb(j.data);return flush(true).then(function(){return true})}
+      if(j&&(j.error==='wrong_pin'||j.error==='no_user')){drop();showModal('in',T.eRelog);return false}
+      return false;
+    },function(){offline=true;paint();return false});
+  }
+  function flush(now){
+    if(!sess)return Promise.resolve();
+    if(busy){dirty=true;return Promise.resolve()}
+    clearTimeout(timer);busy=true;dirty=false;paint();
+    var str;try{str=JSON.stringify(C.get())}catch(e){busy=false;return Promise.resolve()}
+    return api({action:'save',username:sess.u,pin:sess.p,app:C.app,data:str},document.visibilityState==='hidden').then(function(j){
+      busy=false;
+      if(j&&j.ok){lastOk=Date.now();offline=false}
+      else if(j&&(j.error==='wrong_pin'||j.error==='no_user')){drop();showModal('in',T.eRelog)}
+      else dirty=true;
+      paint();if(dirty&&j&&j.ok)schedule()
+    },function(){busy=false;dirty=true;offline=true;paint()})
+  }
+  function schedule(){clearTimeout(timer);timer=setTimeout(function(){flush()},2000)}
+  function changed(){if(!on()||!sess)return;dirty=true;paint();schedule()}
+  function drop(){sess=null;ls(SESSION_KEY,null);clearTimeout(timer);dirty=false;paint()}
+  /* ---- UI ---- */
+  function el(h){var d=document.createElement('div');d.innerHTML=h;return d.firstChild}
+  function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+  function css(){
+    var a=C.accent||'#0369a1';
+    var s=document.createElement('style');
+    s.textContent='.sy-ov{position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;padding:16px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Noto Sans CJK SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif}'
+    +'.sy-box{background:#fff;color:#1f2937;border-radius:20px;max-width:380px;width:100%;max-height:92vh;overflow:auto;padding:22px 20px 16px;box-shadow:0 18px 50px rgba(15,23,42,.28);line-height:1.5;box-sizing:border-box}'
+    +'.sy-box h2{margin:0 0 4px;font-size:21px;color:#111827}.sy-box p{margin:0 0 14px;font-size:14px;color:#4b5563}'
+    +'.sy-tabs{display:flex;background:#f1f5f9;border-radius:12px;padding:3px;margin:0 0 14px}.sy-tabs button{flex:1;border:0;background:none;padding:9px 6px;font:inherit;font-size:15px;font-weight:600;color:#475569;border-radius:10px;cursor:pointer}.sy-tabs button.on{background:#fff;color:'+a+';box-shadow:0 1px 4px rgba(0,0,0,.12)}'
+    +'.sy-box label{display:block;font-size:13px;font-weight:600;color:#374151;margin:10px 0 4px}.sy-box input{width:100%;box-sizing:border-box;border:1.5px solid #d1d5db;border-radius:12px;padding:12px 14px;font:inherit;font-size:17px;color:#111827;background:#fff;outline:0}.sy-box input:focus{border-color:'+a+';box-shadow:0 0 0 3px '+a+'22}'
+    +'.sy-pin{letter-spacing:.5em;text-align:center;font-size:22px!important;font-weight:700}'
+    +'.sy-hint{font-size:12.5px;color:#6b7280;margin:6px 0 0}.sy-err{min-height:20px;font-size:13.5px;color:#b91c1c;margin:10px 0 0}.sy-ok{color:#047857}'
+    +'.sy-go{display:block;width:100%;margin-top:10px;border:0;border-radius:14px;background:'+a+';color:#fff;font:inherit;font-size:17px;font-weight:700;padding:13px;cursor:pointer}.sy-go:disabled{opacity:.6}'
+    +'.sy-sec{display:block;width:100%;margin-top:8px;border:1.5px solid #d1d5db;border-radius:14px;background:#fff;color:#374151;font:inherit;font-size:15px;font-weight:600;padding:11px;cursor:pointer}'
+    +'.sy-skip{display:block;margin:10px auto 0;border:0;background:none;color:#6b7280;font:inherit;font-size:14px;text-decoration:underline;cursor:pointer;padding:8px}'
+    +'.sy-chip{border:1px solid #d1d5db;background:rgba(255,255,255,.92);color:#374151;border-radius:999px;padding:4px 11px;font:inherit;font-size:12.5px;cursor:pointer;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.5}'
+    +'.sy-abs{position:absolute;top:10px;right:10px;z-index:50}.sy-bar{display:flex;justify-content:flex-end;margin:-6px 0 8px}'
+    +'.sy-row{display:flex;justify-content:space-between;font-size:14px;color:#374151;padding:8px 0;border-bottom:1px solid #eef2f7}';
+    document.head.appendChild(s)}
+  function paint(){
+    if(!chip)return;
+    var ic=offline?'☁️✕':busy?'☁️…':dirty?'☁️↑':'☁️';
+    chip.textContent=sess?ic+' '+sess.d:'☁️ '+T.signin;
+    chip.title=sess?(dirty?T.pending:T.synced):T.signin;
+    var st=document.getElementById('sy-status');
+    if(st){st.textContent=busy?T.syncing:offline?T.offline:dirty?T.pending:T.done;var l=document.getElementById('sy-last');if(l)l.textContent=lastOk?new Date(lastOk).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):T.never}
+  }
+  function closeModal(){if(modal){modal.remove();modal=null}}
+  function showModal(mode,msg){
+    closeModal();
+    var m=mode==='menu'?menuHtml():authHtml(mode);
+    modal=el('<div class="sy-ov" role="dialog" aria-modal="true">'+m+'</div>');document.body.appendChild(modal);
+    var box=modal.firstChild;
+    if(mode==='menu'){
+      box.querySelector('#sy-close').onclick=closeModal;
+      box.querySelector('#sy-now').onclick=function(){var b=this;b.disabled=true;pull().then(function(){b.disabled=false;paint()})};
+      box.querySelector('#sy-out').onclick=function(){drop();closeModal();toastIt(T.out)};
+      modal.onclick=function(e){if(e.target===modal)closeModal()};paint();return}
+    var u=box.querySelector('#sy-u'),p=box.querySelector('#sy-p'),err=box.querySelector('#sy-err'),go=box.querySelector('#sy-go');
+    if(msg)err.textContent=msg;
+    p.oninput=function(){p.value=p.value.replace(/\D/g,'').slice(0,4)};
+    box.querySelectorAll('.sy-tabs button').forEach(function(b){b.onclick=function(){showModal(b.dataset.m)}});
+    box.querySelector('#sy-skip').onclick=function(){try{sessionStorage.setItem(SKIP_KEY,'1')}catch(e){}closeModal()};
+    function submit(){
+      var name=u.value.trim(),pin=p.value;err.className='sy-err';
+      if(Array.from(name).length<2||Array.from(name).length>20){err.textContent=T.eName;u.focus();return}
+      if(!/^\d{4}$/.test(pin)){err.textContent=T.ePin;p.focus();return}
+      go.disabled=true;go.textContent=T.wait;err.textContent='';
+      var reg=mode==='new';
+      var body={action:reg?'register':'login',username:name,pin:pin,app:C.app};
+      if(reg)body.data=JSON.stringify(C.get());
+      api(body).then(function(j){
+        go.disabled=false;go.textContent=reg?T.btnNew:T.btnIn;
+        if(j&&j.ok){
+          sess={u:name,p:pin,d:j.display||name};ls(SESSION_KEY,JSON.stringify(sess));offline=false;
+          if(!reg)absorb(j.data);
+          lastPull=Date.now();closeModal();paint();flush(true);toastIt(reg?T.welcomeNew:T.welcomeIn)}
+        else err.textContent=errMsg(j)
+      },function(){go.disabled=false;go.textContent=reg?T.btnNew:T.btnIn;err.textContent=T.eNet});
+    }
+    go.onclick=submit;[u,p].forEach(function(i){i.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();submit()}}});
+    setTimeout(function(){try{u.focus()}catch(e){}},50)
+  }
+  function authHtml(mode){var n=mode==='new';
+    return '<div class="sy-box"><h2>'+T.title+'</h2><p>'+T.sub+'</p>'
+    +'<div class="sy-tabs"><button data-m="new" class="'+(n?'on':'')+'">'+T.tabNew+'</button><button data-m="in" class="'+(n?'':'on')+'">'+T.tabIn+'</button></div>'
+    +'<label for="sy-u">'+T.user+'</label><input id="sy-u" type="text" maxlength="20" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="'+esc(T.userPh)+'">'
+    +'<label for="sy-p">'+T.pin+'</label><input id="sy-p" class="sy-pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="'+(n?'new-password':'current-password')+'" placeholder="'+esc(T.pinPh)+'">'
+    +(n?'<div class="sy-hint">'+T.hint+'</div>':'')
+    +'<div class="sy-err" id="sy-err" role="alert"></div><button class="sy-go" id="sy-go">'+(n?T.btnNew:T.btnIn)+'</button><button class="sy-skip" id="sy-skip">'+T.skip+'</button></div>'}
+  function menuHtml(){
+    return '<div class="sy-box"><h2>☁️ '+T.acct+'</h2><p>'+T.hi+', <b>'+esc(sess?sess.d:'')+'</b> 👋</p>'
+    +'<div class="sy-row"><span id="sy-status"></span></div><div class="sy-row"><span>'+T.lastSync+'</span><span id="sy-last"></span></div>'
+    +'<button class="sy-go" id="sy-now">'+T.syncNow+'</button><button class="sy-sec" id="sy-out">'+T.logout+'</button><button class="sy-skip" id="sy-close">'+T.close+'</button></div>'}
+  function toastIt(s){
+    var t=el('<div style="position:fixed;left:50%;bottom:78px;transform:translateX(-50%);z-index:10000;background:#1f2937;color:#fff;padding:10px 16px;border-radius:999px;font:14px/1.4 -apple-system,\'PingFang SC\',sans-serif;max-width:88vw;text-align:center;box-shadow:0 6px 20px rgba(0,0,0,.25)">'+esc(s)+'</div>');
+    document.body.appendChild(t);setTimeout(function(){t.remove()},2600)}
+  function mountChip(){
+    chip=document.createElement('button');chip.className='sy-chip';chip.type='button';
+    chip.onclick=function(){showModal(sess?'menu':'in')};
+    var host=C.mount&&document.querySelector(C.mount);
+    if(host){host.className='sy-bar';host.appendChild(chip)}else{chip.classList.add('sy-abs');document.body.style.position='relative';document.body.appendChild(chip)}
+    paint()}
+  function init(cfg){
+    if(!on())return; // placeholder URL: the app behaves exactly as before
+    C=cfg;T=TXT[cfg.lang]||TXT.en;css();mountChip();sess=readSess();
+    if(sess&&!sess.d)sess.d=sess.u;
+    window.addEventListener('online',function(){offline=false;if(dirty)flush();paint()});
+    document.addEventListener('visibilitychange',function(){
+      if(!sess)return;
+      if(document.visibilityState==='hidden'){if(dirty)flush(true)}
+      else if(Date.now()-lastPull>60000)pull()});
+    if(sess)pull();
+    else{var skipped=null;try{skipped=sessionStorage.getItem(SKIP_KEY)}catch(e){}if(!skipped)showModal('new')}
+  }
+  return {init:init,changed:changed,flush:function(){return flush(true)},pull:pull,enabled:on,_sess:function(){return sess}};
+})();
+/* ===== end BSP cloud sync ===== */
 const KEY="ace-cpt-quest-v2",blank={xp:0,best:[],wrong:[],streak:0,last:"",perfect:false,mock:0};
 let st;try{st=Object.assign({},blank,JSON.parse(localStorage.getItem(KEY)||"{}"))}catch(e){st=Object.assign({},blank)}
 st=migrateLayout(st);while(st.best.length<LESSONS.length)st.best.push(0);
-const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}};
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}SYNC.changed()};
 const pick=a=>a[Math.floor(Math.random()*a.length)],day=d=>new Date(d).toISOString().slice(0,10);
 function streak(){const d=day(Date.now());if(st.last===d)return;st.streak=st.last===day(Date.now()-864e5)?st.streak+1:1;st.last=d}
 let S={view:"path",les:-1,step:0,qn:0,hearts:5,score:0,picked:null,msg:"",combo:0,rq:0,exam:[],eAns:{},left:0,done:false,timer:null,term:null,gquery:""};
@@ -205,4 +357,11 @@ $.addEventListener("input",e=>{if(e.target&&e.target.id==="gfind"){S.gquery=e.ta
 $.addEventListener("keydown",e=>{const t=e.target.closest&&e.target.closest("[data-act=term]");if(t&&(e.key==="Enter"||e.key===" ")){e.preventDefault();S.term=t.dataset.tid;render()}});
 
 render();
+SYNC.init({app:'ace',lang:'en',accent:'#0369a1',get:function(){return st},merge:function(a,b){ // a = this device, b = cloud: highest scores, union of everything, never lose progress
+  if(!b||typeof b!=='object'||!Array.isArray(b.best)||b.layout!==undefined&&b.layout!==2&&true)return a;
+  var n=Math.max(a.best.length,b.best.length),best=[];for(var i=0;i<n;i++)best.push(Math.max(+a.best[i]||0,+b.best[i]||0));
+  var al=a.last||'',bl=b.last||'',later=al>bl?a:bl>al?b:((+a.xp||0)>=(+b.xp||0)?a:b);
+  var r=Object.assign({},b,a);r.best=best;r.xp=Math.max(+a.xp||0,+b.xp||0);r.mock=Math.max(+a.mock||0,+b.mock||0);r.perfect=!!(a.perfect||b.perfect);
+  r.last=later.last||'';r.streak=al===bl?Math.max(+a.streak||0,+b.streak||0):(+later.streak||0);r.wrong=(later.wrong||[]).slice();
+  return r},set:function(m){st=m;while(st.best.length<LESSONS.length)st.best.push(0);save();render()}});
 </script></body></html>
